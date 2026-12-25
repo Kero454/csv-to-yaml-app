@@ -4185,8 +4185,8 @@ def publish_to_ric():
             'hyperparameters': hyperparameters,
             'xapp_name': model_name,
             'messaging': {
-                'rxMessages': ['A1_POLICY_REQ', 'RIC_SUB_RESP'],
-                'txMessages': ['A1_POLICY_RESP', 'RIC_SUB_REQ', 'RIC_INDICATION']
+                'rxMessages': ['RIC_HEALTH_CHECK_REQ', 'A1_POLICY_REQ', 'RIC_SUB_RESP', 'RIC_INDICATION'],
+                'txMessages': ['RIC_HEALTH_CHECK_RESP', 'A1_POLICY_RESP', 'RIC_SUB_REQ', 'TS_QOE_PREDICTION']
             }
         }
     }
@@ -4363,8 +4363,8 @@ logging.basicConfig(level=getattr(logging, LOG_LEVEL, logging.INFO),
                     stream=sys.stdout, force=True)
 logger = logging.getLogger(XAPP_NAME)
 
-def load_controls():
-    """Load the 'controls' section from the mounted xApp descriptor (config-file.json)."""
+def load_descriptor():
+    """Load the mounted xApp descriptor (config-file.json) as a dict."""
     for path in (
         os.path.join(XAPP_DESCRIPTOR_PATH, "config-file.json"),
         "/app/config-file.json",
@@ -4372,15 +4372,18 @@ def load_controls():
         try:
             with open(path) as f:
                 desc = json.load(f)
-            controls = desc.get("controls", {{}})
-            logger.info(f"Loaded controls from {{path}}: {{len(controls)}} keys")
-            return controls
+            logger.info(f"Loaded descriptor from {{path}}")
+            return desc
         except FileNotFoundError:
             continue
         except Exception as e:
             logger.warning(f"Failed to read descriptor at {{path}}: {{e}}")
     logger.info("No xApp descriptor found, using built-in defaults")
     return {{}}
+
+def load_controls():
+    """Load the 'controls' section from the mounted xApp descriptor (config-file.json)."""
+    return load_descriptor().get("controls", {{}})
 
 class HealthHandler(BaseHTTPRequestHandler):
     xapp_ref = None
@@ -4448,10 +4451,11 @@ class MLModelRunner:
         if not XAPP_REGISTER:
             return
         pod_ip = os.environ.get("POD_IP", socket.gethostbyname(socket.gethostname()))
+        descriptor = load_descriptor() or {{"controls": self.controls}}
         payload = {{"appName": XAPP_NAME, "appVersion": self.controls.get("model_version", ""),
                    "appInstanceName": os.environ.get("HOSTNAME", XAPP_NAME),
                    "httpEndpoint": f"{{pod_ip}}:{{HEALTH_PORT}}", "rmrEndpoint": f"{{pod_ip}}:{{RMR_PORT}}",
-                   "config": json.dumps(self.controls)}}
+                   "configPath": "/ric/v1/config", "config": json.dumps(descriptor)}}
         logger.info(f"Registering with appmgr: POST {{APPMGR_URL}}/ric/v1/register http={{payload['httpEndpoint']}} rmr={{payload['rmrEndpoint']}}")
         for attempt in range(1, 6):
             try:
@@ -4581,14 +4585,25 @@ CMD ["python3", "/app/xapp_main.py"]
         f.write('redis>=4.0.0\n')
 
     # xApp descriptor (config-file.json)
+    rx_msgs = ['RIC_HEALTH_CHECK_REQ', 'A1_POLICY_REQ', 'RIC_SUB_RESP', 'RIC_INDICATION']
+    tx_msgs = ['RIC_HEALTH_CHECK_RESP', 'A1_POLICY_RESP', 'RIC_SUB_REQ', 'TS_QOE_PREDICTION']
     descriptor = {
+        'name': model_name,
         'xapp_name': model_name,
         'version': model_version,
         'containers': [{'name': model_name, 'image': xapp_image_ref(model_name, model_version)}],
-        'messaging': {'ports': [{'name': 'rmr-data', 'container': model_name, 'port': 4560,
-                                  'rxMessages': ['A1_POLICY_REQ', 'RIC_SUB_RESP', 'RIC_INDICATION'],
-                                  'txMessages': ['A1_POLICY_RESP', 'RIC_SUB_REQ', 'PREDICTION_OUTPUT'],
-                                  'policies': [20008]}]},
+        'livenessProbe': {'httpGet': {'path': 'ric/v1/health/alive', 'port': 8080},
+                          'initialDelaySeconds': 5, 'periodSeconds': 15},
+        'readinessProbe': {'httpGet': {'path': 'ric/v1/health/ready', 'port': 8080},
+                           'initialDelaySeconds': 5, 'periodSeconds': 15},
+        'messaging': {'ports': [
+            {'name': 'http', 'container': model_name, 'port': 8080, 'description': 'http service'},
+            {'name': 'rmrroute', 'container': model_name, 'port': 4561, 'description': 'rmr route port'},
+            {'name': 'rmrdata', 'container': model_name, 'port': 4560,
+             'rxMessages': rx_msgs, 'txMessages': tx_msgs, 'policies': [20008],
+             'description': 'rmr data port'}]},
+        'rmr': {'protPort': 'tcp:4560', 'maxSize': 2072, 'numWorkers': 1,
+                'rxMessages': rx_msgs, 'txMessages': tx_msgs, 'policies': [20008]},
         'controls': {'model_type': model_type, 'a1_policy_types': ['ORAN_TrafficSteeringPreference_2.0.0']}
     }
     with open(os.path.join(build_dir, 'config-file.json'), 'w') as f:
@@ -5778,6 +5793,56 @@ def _verify_pkl_in_image(kubectl_base, m_name, pkl_path, docker_image, namespace
     return result
 
 
+@web.route('/api/xapp_live_messages')
+@login_required
+def xapp_live_messages():
+    """Live RMR message counters read from the deployed xApp's /metrics endpoint."""
+    import json as json_mod
+    import subprocess
+
+    pkl_dir = os.path.join(current_app.config['UPLOAD_FOLDER'], 'Users',
+                           secure_filename(current_user.username),
+                           secure_filename(request.args.get('experiment_name', '')), 'ric_artifacts')
+    wanted = request.args.get('model_name', '')
+    states = []
+    if os.path.isdir(pkl_dir):
+        for fname in os.listdir(pkl_dir):
+            if fname.endswith('_publish_state.json'):
+                path = os.path.join(pkl_dir, fname)
+                with open(path) as f:
+                    state = json_mod.load(f)
+                if state.get('packaged') and wanted in ('', state['model_name']):
+                    states.append((os.path.getmtime(path), state['model_name']))
+    if not states:
+        return jsonify({'success': False, 'error': 'No packaged xApp found for this experiment.'}), 404
+    name = max(states)[1]
+
+    fetch = ('import urllib.request as u;'
+             'print(u.urlopen("http://localhost:8080/metrics", timeout=5).read().decode())')
+    error = ''
+    for kubectl in (['kubectl'], ['minikube', '-p', MINIKUBE_PROFILE, 'kubectl', '--']):
+        try:
+            r = subprocess.run(kubectl + ['exec', '-n', 'ricxapp', f'deploy/ricxapp-{name}', '--',
+                                          'python3', '-c', fetch],
+                               capture_output=True, text=True, timeout=20)
+            if r.returncode == 0:
+                metrics = json_mod.loads(r.stdout)
+                live = metrics.get('rmr_messages') or {}
+                return jsonify({
+                    'success': True,
+                    'xapp': name,
+                    'rx': live.get('rx', {}),
+                    'tx': live.get('tx', {}),
+                    'tx_failed': live.get('tx_failed', {}),
+                    'declared': metrics.get('rmr_declared', {}),
+                    'subscription': (metrics.get('e2_subscription') or {}).get('state', 'unknown')
+                })
+            error = (r.stderr or r.stdout).strip()[-300:]
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            error = str(e)
+    return jsonify({'success': False, 'error': f'Cannot read live messages from {name}: {error}'}), 502
+
+
 @web.route('/api/deploy_to_ric', methods=['POST'])
 @login_required
 def deploy_to_ric():
@@ -6121,7 +6186,16 @@ def deploy_to_ric():
                     undeploy_res = _xappctl(['undeploy', m_name], timeout=120)
                     cli_commands.append(undeploy_res['command'])
                     deployment_result['appmgr_undeploy_previous'] = undeploy_res
-                    appmgr_res = _xappctl(['deploy', m_name, '--namespace', 'ricxapp',
+                    try:
+                        gone = subprocess.run(
+                            kubectl_base + ['wait', '--for=delete', 'pod', '-n', 'ricxapp',
+                                            '-l', f'release={m_name}', '--timeout=90s'],
+                            capture_output=True, text=True, timeout=100)
+                        if gone.returncode != 0:
+                            current_app.logger.warning(f"[Step7] waiting for old pod: {gone.stderr.strip()[:200]}")
+                    except (OSError, subprocess.SubprocessError) as e:
+                        current_app.logger.warning(f"[Step7] waiting for old pod: {e}")
+                    appmgr_res = _xappctl(['deploy', m_name, '--version', str(m_version), '--namespace', 'ricxapp',
                                            '--override', json_mod.dumps({'image_pull_policy': pull_policy})])
                     cli_commands.append(appmgr_res['command'])
                     deployment_result['appmgr_deploy'] = appmgr_res

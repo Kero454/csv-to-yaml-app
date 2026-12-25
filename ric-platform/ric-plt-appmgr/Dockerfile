@@ -43,8 +43,11 @@ RUN wget -nv https://get.helm.sh/helm-${HELMVERSION}-linux-amd64.tar.gz \
     && rm -rf helm-${HELMVERSION}-linux-amd64.tar.gz \
     && rm -rf linux-amd64
 
-# Install kubectl from Docker Hub
-#COPY --from=lachlanevenson/k8s-kubectl:v1.16.0 /usr/local/bin/kubectl /usr/local/bin/kubectl
+# Install kubectl (appmgr shells out to it: GetRtmData/GetEndpointInfo read the
+# xApp appconfig ConfigMap and RMR service; without it rx/txMessages stay null)
+ARG KUBECTLVERSION="v1.28.9"
+RUN wget -nv -O /usr/local/bin/kubectl https://dl.k8s.io/release/${KUBECTLVERSION}/bin/linux/amd64/kubectl \
+    && chmod +x /usr/local/bin/kubectl
 
 ENV GOPATH="/go"
 
@@ -94,7 +97,7 @@ RUN apt-get update -y \
 COPY --from=appmgr-build /usr/local/include/ /usr/local/include/
 COPY --from=appmgr-build /usr/local/lib/ /usr/local/lib/
 COPY --from=appmgr-build /usr/local/bin/helm /usr/local/bin/helm
-#COPY --from=appmgr-build /usr/local/bin/kubectl /usr/local/bin/kubectl
+COPY --from=appmgr-build /usr/local/bin/kubectl /usr/local/bin/kubectl
 
 RUN ldconfig
 

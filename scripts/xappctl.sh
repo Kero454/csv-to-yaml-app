@@ -237,10 +237,11 @@ cmd_onboard() {
   log "POST ${ONBOARD_BASE}/onboard  ($(basename "$1") + $(basename "$2"))"
   rest onboarder POST "${ONBOARD_BASE}/onboard" "$payload"
   local rc=$?
-  # 400 "already exists" is acceptable (idempotent re-onboard)
-  if [ $rc -ne 0 ] && [ "$HTTP_CODE" = "400" ]; then
-    log "chart may already exist in chartmuseum (400) - continuing"
-    return 0
+  # The onboarder replaces an existing chart of the same name/version itself,
+  # so a 400 is a real rejection (schema validation / helm lint). Continuing
+  # would deploy the previously onboarded chart.
+  if [ $rc -ne 0 ]; then
+    log "onboard REJECTED (HTTP ${HTTP_CODE:-000}) - the chart in the repo was NOT updated"
   fi
   return $rc
 }
@@ -310,12 +311,14 @@ cmd_subscriptions() {
 cmd_unsubscribe() {
   [ -n "${1:-}" ] || die "usage: unsubscribe <id> | --stale"
   if [ "$1" = "--stale" ]; then
-    local ids id
+    local ids id extra_host="${2:-}"
     ids=$(rest appmgr GET "${APPMGR_BASE}/subscriptions" 2>/dev/null \
           | python3 -c 'import sys,json
+hosts=["://localhost","://127.0.0.1","://host.minikube.internal"]
+if sys.argv[1]: hosts.append("://"+sys.argv[1])
 for s in json.load(sys.stdin):
     u=s.get("data",{}).get("targetUrl","")
-    if "://localhost" in u or "://127.0.0.1" in u: print(s["id"])')
+    if any(h in u for h in hosts): print(s["id"])' "$extra_host")
     [ -n "$ids" ] || { log "no stale (localhost) subscriptions"; return 0; }
     for id in $ids; do
       log "DELETE ${APPMGR_BASE}/subscriptions/$id"

@@ -182,6 +182,10 @@
                                                                 onclick="runPipelineStep(this, 'deploy')">
                                                             <i class="bi bi-rocket-takeoff me-1"></i>Deploy
                                                         </button>
+                                                        <button type="button" class="btn btn-sm btn-outline-secondary w-100 mt-1" onclick="toggleLiveMessages(this)">
+                                                            <i class="bi bi-activity me-1"></i>Live messages
+                                                        </button>
+                                                        <div class="live-messages small text-start mt-1" style="display:none;overflow-wrap:anywhere;"></div>
                                                     </div>
                                                 </div>
                                             </div>
@@ -313,6 +317,42 @@ function renderHyperparams(container, hp, modelType) {
     html += '</div></div></div>';
     container.innerHTML = html;
     container.style.display = 'block';
+}
+
+function toggleLiveMessages(button) {
+    const pipeline = button.closest('.ric-pipeline');
+    const box = pipeline.querySelector('.live-messages');
+    const open = box.style.display === 'none';
+    box.style.display = open ? 'block' : 'none';
+    button.classList.toggle('active', open);
+    clearTimeout(box.liveTimer);
+    box.liveRun = (box.liveRun || 0) + 1;
+    if (!open) return;
+    const run = box.liveRun;
+    box.textContent = 'Loading...';
+    const params = new URLSearchParams({ experiment_name: pipeline.dataset.experiment });
+    if (pipeline.dataset.modelName) params.set('model_name', pipeline.dataset.modelName);
+    const counts = (c) => Object.entries(c).map(([k, v]) => k + ': ' + v).join(', ') || 'none yet';
+    const poll = async () => {
+        let lines;
+        try {
+            const d = await (await fetch('/api/xapp_live_messages?' + params)).json();
+            lines = d.success
+                ? [d.xapp + ' (E2: ' + d.subscription + ')', 'Received: ' + counts(d.rx), 'Transmitted: ' + counts(d.tx)]
+                : [d.error];
+            if (d.success && Object.keys(d.tx_failed).length) lines.push('Failed to send: ' + counts(d.tx_failed));
+        } catch (e) {
+            lines = ['Cannot load live messages: ' + e.message];
+        }
+        if (box.liveRun !== run) return;
+        box.replaceChildren(...lines.map(t => {
+            const row = document.createElement('div');
+            row.textContent = t;
+            return row;
+        }));
+        box.liveTimer = setTimeout(poll, 5000);
+    };
+    poll();
 }
 
 async function runPipelineStep(button, step) {
